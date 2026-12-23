@@ -1,0 +1,4 @@
+websockets>=12.0
+numpy>=1.26.0
+Pillow>=10.0.0
+vizdoom>=1.2.0
