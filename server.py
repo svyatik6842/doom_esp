@@ -22,16 +22,16 @@ CLIENTS = set()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WAD_CANDIDATES = [
-    os.path.join(BASE_DIR, "doom1.wad"),
-    os.path.join(BASE_DIR, "DOOM1.WAD"),
+    os.path.join(BASE_DIR, "doom.wad"),
+    os.path.join(BASE_DIR, "DOOM.WAD"),
+    os.path.join(BASE_DIR, "wads", "doom.wad"),
+    os.path.join(BASE_DIR, "wads", "DOOM.WAD"),
+    "/app/doom.wad",
+    "/app/DOOM.WAD",
     os.path.join(BASE_DIR, "doom2.wad"),
     os.path.join(BASE_DIR, "DOOM2.WAD"),
     os.path.join(BASE_DIR, "freedoom1.wad"),
     os.path.join(BASE_DIR, "freedoom2.wad"),
-    os.path.join(BASE_DIR, "wads", "doom1.wad"),
-    os.path.join(BASE_DIR, "wads", "DOOM1.WAD"),
-    "/app/doom1.wad",
-    "/app/DOOM1.WAD",
 ]
 
 DOOM1_MAPS = [
@@ -175,14 +175,23 @@ async def game_loop():
     tick = 0
 
     try:
-        if HAS_VIZDOOM and wad_path:
-            await broadcast(status_screen_to_ssd1306("LOADING WAD", playlist[0] or ""))
-            game = init_game(wad_path, playlist[0])
-        elif HAS_VIZDOOM:
-            await broadcast(status_screen_to_ssd1306("NO WAD FOUND", "basic.cfg"))
-            game = init_game(None, None)
-        else:
-            await broadcast(status_screen_to_ssd1306("NO VIZDOOM", "FALLBACK GFX"))
+        try:
+            if HAS_VIZDOOM and wad_path:
+                await broadcast(status_screen_to_ssd1306("LOADING WAD", playlist[0] or ""))
+                game = init_game(wad_path, playlist[0])
+            elif HAS_VIZDOOM:
+                await broadcast(status_screen_to_ssd1306("NO WAD FOUND", "basic.cfg"))
+                game = init_game(None, None)
+            else:
+                await broadcast(status_screen_to_ssd1306("NO VIZDOOM", "FALLBACK GFX"))
+        except Exception as e:
+            print(f"init_game failed: {e}")
+            await broadcast(status_screen_to_ssd1306("WAD INIT ERR", "FALLBACK basic"))
+            try:
+                game = init_game(None, None)
+            except Exception as e2:
+                print(f"fallback init_game failed: {e2}")
+                game = None
 
         while True:
             if game is not None:
@@ -229,6 +238,8 @@ async def ws_handler(ws):
         async for msg in ws:
             if isinstance(msg, (bytes, bytearray)) and len(msg) >= 1:
                 LATEST_BUTTONS = msg[0]
+    except (websockets.exceptions.ConnectionClosed, EOFError):
+        pass
     finally:
         CLIENTS.discard(ws)
 
