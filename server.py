@@ -1,7 +1,7 @@
 import asyncio
 import os
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 import websockets
 
 try:
@@ -10,12 +10,17 @@ try:
 except Exception:
     HAS_VIZDOOM = False
 
-BAYER_4X4 = (np.array([
-    [ 0,  8,  2, 10],
-    [12,  4, 14,  6],
-    [ 3, 11,  1,  9],
-    [15,  7, 13,  5]
-], dtype=np.float32) + 0.5) / 16.0
+BAYER_8X8 = (np.array([
+    [ 0, 32,  8, 40,  2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44,  4, 36, 14, 46,  6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [ 3, 35, 11, 43,  1, 33,  9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47,  7, 39, 13, 45,  5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+], dtype=np.float32) + 0.5) / 64.0
+BAYER_8X8_TILED = np.tile(BAYER_8X8, (64 // 8, 128 // 8))
 
 LATEST_BUTTONS = 0
 CLIENTS = set()
@@ -42,45 +47,41 @@ DOOM1_MAPS = [
 DOOM2_MAPS = [f"MAP{i:02d}" for i in range(1, 33)]
 
 
+def mono_to_ssd1306(mono: np.ndarray) -> bytes:
+    out = bytearray(1024)
+    idx = 0
+    for page in range(8):
+        y0 = page * 8
+        for x in range(128):
+            byte = 0
+            for bit in range(8):
+                if mono[y0 + bit, x]:
+                    byte |= (1 << bit)
+            out[idx] = byte
+            idx += 1
+    return bytes(out)
+
+
 def status_screen_to_ssd1306(line1: str, line2: str = "") -> bytes:
     img = Image.new("L", (128, 64), 0)
     draw = ImageDraw.Draw(img)
     draw.text((4, 12), line1[:20], fill=255)
     if line2:
         draw.text((4, 32), line2[:20], fill=255)
-    mono = (np.asarray(img, dtype=np.uint8) > 127)
-    out = bytearray(1024)
-    idx = 0
-    for page in range(8):
-        y0 = page * 8
-        for x in range(128):
-            byte = 0
-            for bit in range(8):
-                if mono[y0 + bit, x]:
-                    byte |= (1 << bit)
-            out[idx] = byte
-            idx += 1
-    return bytes(out)
+    mono = np.asarray(img, dtype=np.uint8) > 127
+    return mono_to_ssd1306(mono)
 
 
 def frame_to_ssd1306(rgb: np.ndarray) -> bytes:
-    img = Image.fromarray(rgb, mode="RGB").convert("L").resize((128, 64))
-    gray = np.asarray(img, dtype=np.float32) / 255.0
-    tiled = np.tile(BAYER_4X4, (64 // 4, 128 // 4))
-    mono = (gray > tiled).astype(np.uint8)
+    img = Image.fromarray(rgb, mode="RGB")
+    img = ImageEnhance.Brightness(img).enhance(1.30)
+    img = ImageEnhance.Contrast(img).enhance(1.40)
+    img = img.convert("L").resize((128, 64), Image.Resampling.LANCZOS)
+    img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=120, threshold=3))
 
-    out = bytearray(1024)
-    idx = 0
-    for page in range(8):
-        y0 = page * 8
-        for x in range(128):
-            byte = 0
-            for bit in range(8):
-                if mono[y0 + bit, x]:
-                    byte |= (1 << bit)
-            out[idx] = byte
-            idx += 1
-    return bytes(out)
+    gray = np.power(np.asarray(img, dtype=np.float32) / 255.0, 0.82)
+    mono = gray > BAYER_8X8_TILED
+    return mono_to_ssd1306(mono)
 
 
 def find_wad_path():
@@ -116,6 +117,10 @@ def init_game(wad_path: str | None, map_name: str | None):
         if map_name:
             game.set_doom_map(map_name)
         game.set_doom_skill(3)
+        try:
+            game.set_episode_timeout(0)
+        except Exception:
+            pass
         game.set_available_buttons([
             vzd.Button.MOVE_FORWARD,
             vzd.Button.TURN_LEFT,
@@ -149,8 +154,9 @@ def decode_buttons(mask: int, use_wad: bool):
     right = bool(mask & (1 << 2))
     fire = bool(mask & (1 << 3))
     if use_wad:
-        return [fwd, left, right, fire, fwd]
-    return [fwd, left, right, fire]
+        use = fwd and fire
+        return [fwd, left, right, fire, use], left or right
+    return [fwd, left, right, fire], left or right
 
 
 async def broadcast(payload: bytes):
@@ -196,7 +202,17 @@ async def game_loop():
         while True:
             if game is not None:
                 if game.is_episode_finished():
-                    if wad_path and len(playlist) > 1:
+                    is_dead = False
+                    try:
+                        is_dead = bool(game.is_player_dead())
+                    except Exception:
+                        is_dead = False
+
+                    if is_dead:
+                        await broadcast(status_screen_to_ssd1306("YOU DIED", playlist[map_idx] or ""))
+                        await asyncio.sleep(1.5)
+                        game.new_episode()
+                    elif wad_path and len(playlist) > 1:
                         map_idx = (map_idx + 1) % len(playlist)
                         next_map = playlist[map_idx]
                         await broadcast(status_screen_to_ssd1306("NEXT LEVEL", next_map))
@@ -205,7 +221,9 @@ async def game_loop():
                     else:
                         game.new_episode()
 
-                game.make_action(decode_buttons(LATEST_BUTTONS, wad_path is not None), 1)
+                actions, is_turning = decode_buttons(LATEST_BUTTONS, wad_path is not None)
+                tics = 3 if is_turning else 1
+                game.make_action(actions, tics)
                 state = game.get_state()
                 rgb = state.screen_buffer if state else np.zeros((120, 160, 3), dtype=np.uint8)
                 payload = frame_to_ssd1306(rgb)
