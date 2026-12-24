@@ -1,7 +1,7 @@
 import asyncio
 import os
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import websockets
 
 try:
@@ -24,6 +24,7 @@ BAYER_8X8_TILED = np.tile(BAYER_8X8, (64 // 8, 128 // 8))
 
 LATEST_BUTTONS = 0
 CLIENTS = set()
+PREV_GRAY = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WAD_CANDIDATES = [
@@ -73,14 +74,24 @@ def status_screen_to_ssd1306(line1: str, line2: str = "") -> bytes:
 
 
 def frame_to_ssd1306(rgb: np.ndarray) -> bytes:
-    img = Image.fromarray(rgb, mode="RGB")
-    img = ImageEnhance.Brightness(img).enhance(1.30)
-    img = ImageEnhance.Contrast(img).enhance(1.40)
-    img = img.convert("L").resize((128, 64), Image.Resampling.LANCZOS)
-    img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=120, threshold=3))
+    global PREV_GRAY
 
-    gray = np.power(np.asarray(img, dtype=np.float32) / 255.0, 0.82)
-    mono = gray > BAYER_8X8_TILED
+    img = Image.fromarray(rgb, mode="RGB").convert("L")
+    # М'яка авто-експозиція, щоб темні коридори не провалювались у чорне
+    img = ImageOps.autocontrast(img, cutoff=2)
+    img = img.resize((128, 64), Image.Resampling.LANCZOS)
+    img = img.filter(ImageFilter.UnsharpMask(radius=0.9, percent=105, threshold=4))
+
+    gray = np.asarray(img, dtype=np.float32) / 255.0
+    gray = np.power(gray, 0.78)
+
+    # Легке згладжування між кадрами проти мерехтіння на OLED
+    if PREV_GRAY is not None and PREV_GRAY.shape == gray.shape:
+        gray = 0.72 * gray + 0.28 * PREV_GRAY
+    PREV_GRAY = gray
+
+    # Невеликий зсув порогу (0.03) робить силуети читабельнішими
+    mono = (gray + 0.03) > BAYER_8X8_TILED
     return mono_to_ssd1306(mono)
 
 
@@ -173,7 +184,7 @@ async def broadcast(payload: bytes):
 
 
 async def game_loop():
-    global LATEST_BUTTONS
+    global LATEST_BUTTONS, PREV_GRAY
     wad_path = find_wad_path()
     playlist = build_map_playlist(wad_path) if wad_path else [None]
     map_idx = 0
@@ -211,18 +222,22 @@ async def game_loop():
                     if is_dead:
                         await broadcast(status_screen_to_ssd1306("YOU DIED", playlist[map_idx] or ""))
                         await asyncio.sleep(1.5)
+                        PREV_GRAY = None
                         game.new_episode()
                     elif wad_path and len(playlist) > 1:
                         map_idx = (map_idx + 1) % len(playlist)
                         next_map = playlist[map_idx]
                         await broadcast(status_screen_to_ssd1306("NEXT LEVEL", next_map))
                         game.close()
+                        PREV_GRAY = None
                         game = init_game(wad_path, next_map)
                     else:
+                        PREV_GRAY = None
                         game.new_episode()
 
                 actions, is_turning = decode_buttons(LATEST_BUTTONS, wad_path is not None)
-                tics = 3 if is_turning else 1
+                # Помірна швидкість повороту (зменшено з 3 до 2)
+                tics = 2 if is_turning else 1
                 game.make_action(actions, tics)
                 state = game.get_state()
                 rgb = state.screen_buffer if state else np.zeros((120, 160, 3), dtype=np.uint8)
